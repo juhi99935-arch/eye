@@ -1,0 +1,480 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Crimson Eye Seal</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: none; touch-action: none; }
+  #hint {
+    position: fixed; left: 12px; bottom: 10px; font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace;
+    color: rgba(255, 120, 150, .45); pointer-events: none; letter-spacing: .08em;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">move = the eye watches &middot; click / tap = turn the seal &middot; R = restart</div>
+
+<script>
+/* ============================================================
+   CRIMSON EYE : SEAL  --  ASCII eye, breaking the seal
+   Single file, no dependencies. Everything is drawn into a small
+   hidden "scene" canvas, then converted to coloured ASCII glyphs.
+   ============================================================ */
+
+// ---------- timeline (seconds) ----------
+const SECONDS = 14.0;
+const BPM     = 140, BEAT = 60 / BPM;                 // 0.4286 s
+const TAPS    = [4, 6, 8, 10].map(b => b * BEAT);     // seal gets picked like a lock
+const HOLD    = 6.43;                                 // eye narrows, holds its breath
+const SHATTER = 6.857;                                // glass breaks
+const TWIST   = 10.286;                               // shards fly back as a giant seal
+const SLAM    = 12.0;                                 // seal slams shut, cursor crushed
+const SHUT    = 13.5;                                 // fade out
+
+const TEXT_RING = "CRIMSON EYE · BREAKING THE SEAL · ";   // change this stamp text
+const INK = {
+  crimson: [255, 18, 31],
+  rose:    [255, 107, 128],
+  bone:    [235, 225, 220],
+};
+
+// ---------- helpers ----------
+const TAU = Math.PI * 2;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const easeOutBack = t => { t = clamp(t); const c = 1.9; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+function rngSeed(s) { return () => { s |= 0; s = s + 0x6D2B79F5 | 0; let t = Math.imul(s ^ s >>> 15, 1 | s); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+
+const rnd = rngSeed(1337);
+
+// ---------- canvases ----------
+const view = document.getElementById("c");
+const vctx = view.getContext("2d");
+const scene = document.createElement("canvas");
+const sctx = scene.getContext("2d", { willReadFrequently: true });
+const small = document.createElement("canvas");
+const smctx = small.getContext("2d", { willReadFrequently: true });
+
+const SS = 2;                 // scene supersampling
+let cols, rows, cellW, cellH, ratio, Wd, Hd, dpr;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = innerWidth, h = innerHeight;
+  cols = clamp(Math.round(w / 8), 60, 170);
+  cellW = w / cols;
+  cellH = cellW * 1.8;
+  rows = Math.ceil(h / cellH);
+  ratio = cellH / cellW;
+  Wd = cols; Hd = rows * ratio;                 // world units = 1 cell width, isotropic
+  view.width = Math.round(w * dpr); view.height = Math.round(h * dpr);
+  scene.width = cols * SS; scene.height = rows * SS;
+  small.width = cols; small.height = rows;
+  vctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  vctx.font = `${(cellW / 0.6).toFixed(1)}px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+  vctx.textAlign = "center"; vctx.textBaseline = "middle";
+}
+addEventListener("resize", resize);
+resize();
+
+// ---------- input ----------
+const mouse = { x: innerWidth * .6, y: innerHeight * .6, real: false, last: -99 };
+let userClicks = [];                            // {t, nx, ny}
+function onMove(e) { mouse.x = e.clientX; mouse.y = e.clientY; mouse.real = true; mouse.last = performance.now(); }
+addEventListener("pointermove", onMove);
+addEventListener("pointerdown", e => {
+  onMove(e); startAudio();
+  if (T < HOLD) userClicks.push({ t: T, wx: e.clientX / cellW, wy: e.clientY / cellH * ratio, crack: makeCrack(rnd, true) });
+  userNotch(T);
+});
+addEventListener("keydown", e => { if (e.key === "r" || e.key === "R") restart(); });
+
+// ---------- audio (tiny synth, optional) ----------
+let actx = null;
+function startAudio() { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {} }
+function clank(strength = 1, low = false) {
+  if (!actx) return;
+  try {
+    const t0 = actx.currentTime, g = actx.createGain();
+    g.gain.setValueAtTime(.25 * strength, t0); g.gain.exponentialRampToValueAtTime(.001, t0 + (low ? .9 : .25));
+    g.connect(actx.destination);
+    const o = actx.createOscillator(); o.type = low ? "sine" : "square";
+    o.frequency.setValueAtTime(low ? 70 : 520, t0); o.frequency.exponentialRampToValueAtTime(low ? 30 : 180, t0 + .2);
+    o.connect(g); o.start(t0); o.stop(t0 + 1);
+    const n = actx.createBuffer(1, actx.sampleRate * .15, actx.sampleRate), d = n.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    const s = actx.createBufferSource(); s.buffer = n; s.connect(g); s.start(t0);
+  } catch (e) {}
+}
+function userNotch() { clank(.6); }
+
+// ---------- procedural assets ----------
+// glass cracks (unit coords: x in units of eye half-width, y in units of eye half-height)
+function makeCrack(r, user) {
+  const rays = [], n = 5 + Math.floor(r() * 3);
+  const ox = user ? 0 : (r() - .5) * .8, oy = user ? 0 : (r() - .5) * .8;
+  for (let i = 0; i < n; i++) {
+    let a = r() * TAU, x = 0, y = 0; const pts = [[0, 0]], br = [];
+    for (let k = 0; k < 7; k++) {
+      a += (r() - .5) * .9; const L = .06 + r() * .1;
+      x += Math.cos(a) * L; y += Math.sin(a) * L; pts.push([x, y]);
+      if ((k === 2 || k === 4) && r() < .8) {
+        let bx = x, by = y, ba = a + (r() < .5 ? -1 : 1) * (.5 + r() * .6); const bp = [[bx, by]];
+        for (let j = 0; j < 3; j++) { bx += Math.cos(ba) * (.04 + r() * .05); by += Math.sin(ba) * (.04 + r() * .05); bp.push([bx, by]); ba += (r() - .5) * .8; }
+        br.push(bp);
+      }
+    }
+    rays.push({ pts, br });
+  }
+  return { ox, oy, rays };
+}
+const cracks = TAPS.map(() => makeCrack(rnd, false));
+
+// veins on the sclera
+const veins = [];
+for (let i = 0; i < 46; i++) {
+  const side = rnd() < .5 ? -1 : 1, y0 = (rnd() - .5) * 1.4;
+  let x = side * (1.0 + rnd() * .05), y = y0, a = Math.atan2(-y * .4, -side) + (rnd() - .5) * .6;
+  const pts = [[x, y]];
+  for (let k = 0; k < 9; k++) { a += (rnd() - .5) * .7; x += Math.cos(a) * .07; y += Math.sin(a) * .07 * .6; pts.push([x, y]); }
+  veins.push(pts);
+}
+// iris streaks and rune marks
+const streaks = Array.from({ length: 150 }, () => ({ a: rnd() * TAU, r0: .25 + rnd() * .2, r1: .6 + rnd() * .4, w: .2 + rnd() * .5, v: .4 + rnd() * .6 }));
+const RUNES = Array.from({ length: 72 }, () => ({ h: .6 + rnd() * .4, br: Math.floor(rnd() * 4), side: rnd() < .5 ? -1 : 1, off: rnd() }));
+const BIG_RUNES = Array.from({ length: 48 }, () => ({ h: .6 + rnd() * .4, br: Math.floor(rnd() * 4), side: rnd() < .5 ? -1 : 1, off: rnd() }));
+// shards
+const GL = "<>/\\|-+*%#^v=:~";
+const shards = Array.from({ length: 560 }, () => {
+  const ang = rnd() * TAU, rad = Math.sqrt(rnd()) * .9;
+  return {
+    sx: Math.cos(ang) * rad, sy: Math.sin(ang) * rad,
+    dir: ang + (rnd() - .5) * .6, dist: .25 + rnd() * .9,
+    ro: .18 + rnd() * .72, w: (rnd() < .5 ? -1 : 1) * (.5 + rnd() * 1.6), ph: rnd() * TAU,
+    g: GL[Math.floor(rnd() * GL.length)], tp: rnd() * TAU, tc: rnd() < .5,
+  };
+});
+
+// ---------- drawing primitives (scene space) ----------
+function rune(ctx, x, y, h, rot, br, side, lw, col) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(0, -h / 2); ctx.lineTo(0, h / 2);
+  if (br === 0) { ctx.moveTo(0, -h / 2); ctx.lineTo(side * h * .35, -h * .2); }
+  if (br === 1) { ctx.moveTo(0, -h * .1); ctx.lineTo(side * h * .35, h * .2); ctx.moveTo(0, -h / 2); ctx.lineTo(side * h * .3, -h * .3); }
+  if (br === 2) { ctx.moveTo(-h * .25, -h * .25); ctx.lineTo(h * .25, h * .25); }
+  if (br === 3) { ctx.moveTo(0, -h / 2); ctx.lineTo(side * h * .35, 0); ctx.lineTo(0, h * .1); }
+  ctx.stroke(); ctx.restore();
+}
+function runeRing(ctx, cx, cy, r0, r1, marks, set, rot, lw, col) {
+  const mid = (r0 + r1) / 2, h = r1 - r0;
+  for (let i = 0; i < marks; i++) {
+    const a = rot + i / marks * TAU, m = set[i % set.length];
+    rune(ctx, cx + Math.cos(a) * mid, cy + Math.sin(a) * mid, h * m.h, a + Math.PI / 2, m.br, m.side, lw, col);
+  }
+}
+function tri(ctx, cx, cy, r, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < 3; i++) { const a = rot + i / 3 * TAU; i ? ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r) : ctx.moveTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r); }
+  ctx.closePath(); ctx.stroke();
+}
+function sigil(ctx, cx, cy, r, rot, col, lw, withRunes, runeRot) {
+  ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.lineJoin = "round";
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, r * .66, 0, TAU); ctx.stroke();
+  tri(ctx, cx, cy, r * .66, -Math.PI / 2 + rot);
+  tri(ctx, cx, cy, r * .66, Math.PI / 2 - rot);
+  ctx.fillStyle = col;
+  for (let i = 0; i < 6; i++) { const a = -Math.PI / 2 + rot * (i % 2 ? -1 : 1) + i * TAU / 6; ctx.beginPath(); ctx.arc(cx + Math.cos(a) * r * .66, cy + Math.sin(a) * r * .66, lw * .8, 0, TAU); ctx.fill(); }
+  if (withRunes) runeRing(ctx, cx, cy, r * .72, r * .96, 72, RUNES, runeRot, lw * .55, col);
+}
+
+// ---------- state derived from time ----------
+function allTaps() {                       // scripted taps + the user's clicks
+  const a = TAPS.slice(); for (const c of userClicks) a.push(c.t); return a.sort((x, y) => x - y);
+}
+function sealAngle(t) {
+  let ang = t * .18;
+  for (const ti of allTaps()) { if (ti > HOLD) break; if (t >= ti) ang += (Math.PI / 6) * easeOutBack((t - ti) / .22); }
+  return ang;
+}
+function shakeAt(t) { let s = 0; for (const ti of allTaps()) if (t >= ti && t < ti + .5) s += Math.exp(-(t - ti) * 14) * Math.sin((t - ti) * 90); return s; }
+function beatPulse(t) { const p = (t % BEAT) / BEAT; return Math.exp(-p * 5); }
+
+// smoothed eye look
+const look = { x: 0, y: 0 };
+
+// ---------- scene render ----------
+function renderScene(t) {
+  const ctx = sctx;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, scene.width, scene.height);
+  ctx.setTransform(SS, 0, 0, SS / ratio, 0, 0);          // world units, isotropic
+
+  const cx = Wd / 2, cy = Hd / 2;
+  const a = Math.min(Wd * .47, Hd * .9), b = a * .56;       // eye half width / half height
+  const pulse = beatPulse(t), taps = allTaps().filter(x => x <= t && x < HOLD).length;
+
+  // eye openness
+  let open = 1;
+  if (t < .6) open = smooth(0, .6, t);
+  if (t >= HOLD && t < SHATTER) open = lerp(1, .07, smooth(HOLD, HOLD + .35, t)) * (1 + .3 * Math.sin(t * 60) * .15);
+  if (t >= SHATTER) open = 1 + .12 * Math.exp(-(t - SHATTER) * 8) * Math.cos((t - SHATTER) * 30);
+  const bb = b * open;
+
+  // look direction (stare until SHATTER)
+  const mx = (mouse.x / innerWidth - .5) * 2, my = (mouse.y / innerHeight - .5) * 2;
+  const tw = t < SHATTER ? .37 : 0;
+  const tx = (t < SHATTER ? clamp(mx, -1, 1) : 0) + Math.sin(t * 17.3) * Math.sin(t * 3.1) * tw * .15;
+  const ty = (t < SHATTER ? clamp(my, -1, 1) : 0) + Math.sin(t * 13.7) * tw * .1;
+  look.x += (tx - look.x) * .18; look.y += (ty - look.y) * .18;
+
+  const ir = Math.min(b * .98, a * .5);
+  const ix = cx + look.x * (a * .42) + shakeAt(t) * .5, iy = cy + look.y * (b * .55) * open;
+
+  // --- eye clip ---
+  ctx.save();
+  ctx.beginPath(); ctx.moveTo(cx - a, cy);
+  ctx.quadraticCurveTo(cx, cy - 2 * bb, cx + a, cy);
+  ctx.quadraticCurveTo(cx, cy + 2 * bb, cx - a, cy);
+  ctx.closePath(); ctx.clip();
+
+  // sclera
+  const sg = ctx.createRadialGradient(cx, cy, b * .3, cx, cy, a);
+  sg.addColorStop(0, "rgb(235,70,105)"); sg.addColorStop(.7, "rgb(190,38,75)"); sg.addColorStop(1, "rgb(60,6,22)");
+  ctx.fillStyle = sg; ctx.fillRect(cx - a, cy - b * 2, a * 2, b * 4);
+  // veins
+  ctx.strokeStyle = "rgba(255,70,90,.55)"; ctx.lineWidth = .35;
+  for (const v of veins) { ctx.beginPath(); v.forEach((p, i) => i ? ctx.lineTo(cx + p[0] * a, cy + p[1] * b) : ctx.moveTo(cx + p[0] * a, cy + p[1] * b)); ctx.stroke(); }
+
+  // iris
+  const glare = .75 + .25 * pulse + taps * .05;
+  const ig = ctx.createRadialGradient(ix, iy, ir * .08, ix, iy, ir);
+  ig.addColorStop(0, "rgb(40,0,8)"); ig.addColorStop(.18, "rgb(255,20,40)"); ig.addColorStop(.7, `rgb(${Math.min(255, 235 * glare) | 0},14,34)`); ig.addColorStop(1, "rgb(95,0,18)");
+  ctx.fillStyle = ig; ctx.beginPath(); ctx.arc(ix, iy, ir, 0, TAU); ctx.fill();
+  for (const s of streaks) {                                  // radial fibres
+    ctx.strokeStyle = `rgba(255,${60 + s.v * 80 | 0},${80 + s.v * 60 | 0},${.12 + s.v * .22})`; ctx.lineWidth = s.w * .5;
+    ctx.beginPath(); ctx.moveTo(ix + Math.cos(s.a) * ir * s.r0, iy + Math.sin(s.a) * ir * s.r0); ctx.lineTo(ix + Math.cos(s.a) * ir * s.r1, iy + Math.sin(s.a) * ir * s.r1); ctx.stroke();
+  }
+  // the seal inside the iris: alive until it breaks
+  const alive = t < SHATTER ? 1 : Math.max(.0, 1 - (t - SHATTER) * 2);
+  if (alive > 0) {
+    const ang = sealAngle(t);
+    sigil(ctx, ix, iy, ir * .95, ang, rgba([255, 240, 240], .95 * alive), Math.max(.8, ir * .06), true, -ang * 1.5);
+  }
+  // pupil
+  const pr = ir * (.14 + .03 * pulse + (t >= SHATTER ? .02 : 0));
+  ctx.fillStyle = "#000"; ctx.beginPath(); ctx.arc(ix, iy, pr, 0, TAU); ctx.fill();
+  // glare (glass highlight)
+  if (t < SHATTER) {
+    const gg = ctx.createRadialGradient(ix - ir * .35, iy - ir * .4, 0, ix - ir * .35, iy - ir * .4, ir * .5);
+    gg.addColorStop(0, `rgba(255,235,240,${.55 + .3 * pulse})`); gg.addColorStop(1, "rgba(255,235,240,0)");
+    ctx.fillStyle = gg; ctx.beginPath(); ctx.arc(ix, iy, ir, 0, TAU); ctx.fill();
+  }
+
+  // glass cracks spread with every tap, until it shatters
+  if (t < SHATTER) {
+    const list = [];
+    TAPS.forEach((ti, i) => list.push({ t: ti, c: cracks[i], ox: cx + cracks[i].ox * a * .5, oy: cy + cracks[i].oy * b * .8 }));
+    for (const u of userClicks) list.push({ t: u.t, c: u.crack, ox: u.wx, oy: u.wy });
+    for (const k of list) {
+      if (t < k.t) continue;
+      const p = clamp((t - k.t) / .55), shown = p * 7;
+      ctx.strokeStyle = `rgba(255,235,240,${.9})`; ctx.lineWidth = .32;
+      for (const ray of k.c.rays) {
+        ctx.beginPath(); ctx.moveTo(k.ox, k.oy);
+        for (let i = 1; i <= 7; i++) {
+          const f = clamp(shown - (i - 1));
+          if (f <= 0) break;
+          const p0 = ray.pts[i - 1], p1 = ray.pts[i];
+          ctx.lineTo(k.ox + (p0[0] + (p1[0] - p0[0]) * f) * a, k.oy + (p0[1] + (p1[1] - p0[1]) * f) * b);
+        }
+        ctx.stroke();
+        if (shown > 3) for (const bp of ray.br) { ctx.beginPath(); bp.forEach((q, i) => i ? ctx.lineTo(k.ox + q[0] * a, k.oy + q[1] * b) : ctx.moveTo(k.ox + q[0] * a, k.oy + q[1] * b)); ctx.stroke(); }
+      }
+    }
+  }
+  ctx.restore();
+
+  // eyelid rim
+  ctx.strokeStyle = "rgba(225,200,210,.55)"; ctx.lineWidth = .7;
+  ctx.beginPath(); ctx.moveTo(cx - a, cy); ctx.quadraticCurveTo(cx, cy - 2 * bb, cx + a, cy); ctx.quadraticCurveTo(cx, cy + 2 * bb, cx - a, cy); ctx.stroke();
+  ctx.strokeStyle = "rgba(255,40,70,.25)"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(cx - a * 1.02, cy); ctx.quadraticCurveTo(cx, cy - 2.15 * bb, cx + a * 1.02, cy); ctx.quadraticCurveTo(cx, cy + 2.15 * bb, cx - a * 1.02, cy); ctx.stroke();
+
+  // --- giant seal ---
+  if (t >= TWIST && t < SHUT + .3) {
+    const R0 = Math.min(Wd, Hd) * .5;
+    const fly = easeOutBack(clamp((t - TWIST) / (SLAM - TWIST)) * 1.0);
+    const sc = t < SLAM ? lerp(3.2, 1, smooth(0, 1, clamp((t - TWIST) / (SLAM - TWIST)))) : 1 + .08 * Math.exp(-(t - SLAM) * 9) * Math.cos((t - SLAM) * 40);
+    const R = R0 * sc;
+    const steps = Math.floor((t - TWIST) / BEAT), fr = ((t - TWIST) % BEAT) / BEAT;
+    const rot = (steps + easeOutBack(fr * 3)) * (Math.PI / 12) + t * .05;      // locks on every beat
+    const al = smooth(TWIST, TWIST + .8, t);
+    const sh = t >= SLAM ? Math.exp(-(t - SLAM) * 8) * Math.sin(t * 90) * 1.6 : 0;
+    ctx.save(); ctx.translate(sh, sh * .5);
+    const col = rgba(INK.bone, .9 * al);
+    sigil(ctx, cx, cy, R, rot, col, Math.max(.7, R * .012), false, 0);
+    runeRing(ctx, cx, cy, R * 1.02, R * 1.14, 96, BIG_RUNES, -rot * 2, Math.max(.35, R * .006), rgba(INK.crimson, .9 * al));
+    ctx.strokeStyle = rgba(INK.rose, .7 * al); ctx.lineWidth = Math.max(.5, R * .008);
+    ctx.beginPath(); ctx.arc(cx, cy, R * 1.17, 0, TAU); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, R * .35, 0, TAU); ctx.stroke();
+    // stamped ring text
+    if (t >= SLAM + BEAT) {
+      const n = TEXT_RING.length, reveal = clamp((t - SLAM - BEAT) / .9), rr = R * 1.3;
+      ctx.fillStyle = rgba(INK.bone, .9); ctx.font = `bold ${Math.max(2, R * .07)}px monospace`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      for (let i = 0; i < n * reveal; i++) {
+        const an = -Math.PI / 2 + i / n * TAU + rot * .2;
+        ctx.save(); ctx.translate(cx + Math.cos(an) * rr, cy + Math.sin(an) * rr); ctx.rotate(an + Math.PI / 2); ctx.fillText(TEXT_RING[i], 0, 0); ctx.restore();
+      }
+    }
+    ctx.restore();
+    // chain from the cursor to the seal until it slams
+    if (t < SLAM) {
+      const c = cursorWorld(t); ctx.strokeStyle = rgba(INK.rose, .8 * al); ctx.lineWidth = .5; ctx.setLineDash([1.2, 1]);
+      ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(cx, cy); ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+
+  // --- cursor (white arrow) -> crushed into a rune at SLAM ---
+  const cp = cursorWorld(t);
+  if (t < SLAM || t < SHUT) {
+    const k = t < SLAM ? 1 : 1 - smooth(0, .3, t - SLAM);
+    if (k > .02) {
+      ctx.save(); ctx.translate(cp.x, cp.y); ctx.scale(k, k);
+      ctx.fillStyle = "#fff"; ctx.strokeStyle = "#000"; ctx.lineWidth = .3;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, 3.6); ctx.lineTo(1, 2.9); ctx.lineTo(1.8, 4.6); ctx.lineTo(2.5, 4.3); ctx.lineTo(1.7, 2.7); ctx.lineTo(3, 2.7); ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+    if (t >= SLAM) {
+      const g = smooth(.1, .5, t - SLAM);
+      rune(ctx, cp.x, cp.y, 4.2 * g, 0, 1, 1, .7, rgba(INK.crimson, g));
+      ctx.strokeStyle = rgba(INK.rose, .5 * g); ctx.lineWidth = .3; ctx.beginPath(); ctx.arc(cp.x, cp.y, 3.2 * g, 0, TAU); ctx.stroke();
+    }
+  }
+
+  // flashes + fades
+  let flash = 0;
+  if (t >= SHATTER) flash = Math.max(flash, .8 * Math.exp(-(t - SHATTER) * 7));
+  if (t >= SLAM) flash = Math.max(flash, .6 * Math.exp(-(t - SLAM) * 9));
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (flash > .01) { ctx.fillStyle = `rgba(255,200,210,${flash})`; ctx.fillRect(0, 0, scene.width, scene.height); }
+  const fade = Math.min(smooth(0, .5, t), 1 - smooth(SHUT, SECONDS, t));
+  if (fade < 1) { ctx.fillStyle = `rgba(0,0,0,${1 - fade})`; ctx.fillRect(0, 0, scene.width, scene.height); }
+
+  return { cx, cy, a, b, bb, ir, R: Math.min(Wd, Hd) * .5 };
+}
+
+function cursorWorld(t) {
+  return { x: mouse.x / cellW, y: mouse.y / cellH * ratio };
+}
+
+// ---------- scene -> ASCII ----------
+const RAMP = " .'`,:;-~=+*xoX#%@";
+const bgGlyphs = ".:'`,";
+const colCache = new Map();
+function colStr(r, g, b) {
+  const key = (r >> 4) << 8 | (g >> 4) << 4 | (b >> 4);
+  let s = colCache.get(key); if (!s) { s = `rgb(${(r >> 4) * 17},${(g >> 4) * 17},${(b >> 4) * 17})`; colCache.set(key, s); } return s;
+}
+const hash = (x, y, z) => { let h = (x * 374761393 + y * 668265263 + z * 2147483647) | 0; h = (h ^ (h >> 13)) * 1274126177; return ((h ^ (h >> 16)) >>> 0) / 4294967296; };
+
+function toAscii(t, geo) {
+  smctx.imageSmoothingEnabled = true; smctx.imageSmoothingQuality = "high";
+  smctx.drawImage(scene, 0, 0, cols, rows);
+  const d = smctx.getImageData(0, 0, cols, rows).data;
+  const L = new Float32Array(cols * rows);
+  for (let i = 0; i < L.length; i++) L[i] = (d[i * 4] * .3 + d[i * 4 + 1] * .45 + d[i * 4 + 2] * .25) / 255;
+
+  vctx.fillStyle = "#000"; vctx.fillRect(0, 0, innerWidth, innerHeight);
+  const tick = Math.floor(t * 6);
+  for (let j = 0; j < rows; j++) {
+    for (let i = 0; i < cols; i++) {
+      const k = j * cols + i, l = L[k], r = d[k * 4], g = d[k * 4 + 1], bl = d[k * 4 + 2];
+      let ch, col;
+      if (l < .035) {                                    // dim glyph field in the background
+        const h = hash(i, j, tick >> 1);
+        if (h > .55) continue;
+        ch = bgGlyphs[(h * 50 | 0) % bgGlyphs.length]; col = `rgba(120,50,70,${.18 + h * .25})`;
+      } else {
+        const gx = (L[k + (i < cols - 1 ? 1 : 0)] - L[k - (i > 0 ? 1 : 0)]) * .5;
+        const gy = (L[k + (j < rows - 1 ? cols : 0)] - L[k - (j > 0 ? cols : 0)]) * .5 * ratio;
+        const mag = Math.hypot(gx, gy);
+        if (mag > .09) {                                 // strong edge -> stroke glyph along the edge
+          let an = Math.atan2(gy, gx) + Math.PI / 2; an = ((an % Math.PI) + Math.PI) % Math.PI;   // 0..PI
+          ch = an < Math.PI / 8 || an > 7 * Math.PI / 8 ? "-" : an < 3 * Math.PI / 8 ? "\\" : an < 5 * Math.PI / 8 ? "|" : "/";
+        } else ch = RAMP[Math.min(RAMP.length - 1, (Math.pow(l, .72) * RAMP.length * 1.2) | 0)];
+        if (ch === " ") continue;
+        const m = Math.max(r, g, bl, 1), boost = Math.min(2.2, 255 / m * (.55 + l * .6));
+        col = colStr(Math.min(255, r * boost), Math.min(255, g * boost * .92), Math.min(255, bl * boost * .95));
+      }
+      vctx.fillStyle = col; vctx.fillText(ch, (i + .5) * cellW, (j + .5) * cellH);
+    }
+  }
+  drawShards(t, geo);
+}
+
+function drawShards(t, geo) {
+  if (t < SHATTER || t > SLAM + 1.1) return;
+  const tp = t - SHATTER, cx = geo.cx, cy = geo.cy, pulse = beatPulse(t);
+  const R = geo.R, wob = t > TWIST ? smooth(0, 1, clamp((t - TWIST) / (SLAM - TWIST))) : 0;
+  const fade = t > SLAM ? 1 - smooth(.2, 1.1, t - SLAM) : 1;
+  const sz = cellW / .6;
+  for (let n = 0; n < shards.length; n++) {
+    const s = shards[n];
+    // burst outwards from the eye, then orbit
+    const bs = 1 - Math.exp(-tp * 4.5);
+    const bx = cx + s.sx * geo.a * .8 + Math.cos(s.dir) * s.dist * geo.a * .8 * bs;
+    const by = cy + s.sy * geo.b * .9 + Math.sin(s.dir) * s.dist * geo.b * 1.6 * bs;
+    const ph = s.ph + s.w * tp, rr = s.ro * geo.a * (1 + .07 * pulse);
+    const ox = cx + Math.cos(ph) * rr, oy = cy + Math.sin(ph) * rr * .5;
+    const m = smooth(.25, 1.3, tp);
+    let x = lerp(bx, ox, m), y = lerp(by, oy, m);
+    // fly back to become the giant seal's ring
+    if (wob > 0) {
+      const ta = s.tp + t * .2, onRing = s.tc;
+      const tx = cx + Math.cos(ta) * R * (onRing ? 1 : .66), ty = cy + Math.sin(ta) * R * (onRing ? 1 : .66);
+      x = lerp(x, tx, wob); y = lerp(y, ty, wob);
+    }
+    const sx = x / Wd * innerWidth, sy = y / Hd * innerHeight;
+    if (sx < -10 || sx > innerWidth + 10 || sy < -10 || sy > innerHeight + 10) continue;
+    const tw = .55 + .45 * Math.sin(t * 9 + s.ph * 3);
+    vctx.fillStyle = (n % 5 === 0) ? `rgba(255,120,140,${.9 * fade})` : `rgba(255,${235 - n % 40},${240 - n % 30},${(.55 + .45 * tw) * fade})`;
+    vctx.fillText(s.g, sx, sy);
+  }
+}
+
+// ---------- main loop ----------
+let t0 = performance.now(), T = 0, prevT = 0, last = 0;
+const fired = new Set();
+function restart() { t0 = performance.now(); userClicks = []; fired.clear(); T = 0; prevT = 0; }
+function events(t) {
+  const ev = [[TAPS[0], "c"], [TAPS[1], "c"], [TAPS[2], "c"], [TAPS[3], "c"], [SHATTER, "b"], [SLAM, "b"]];
+  for (const [et, k] of ev) { const key = et + k; if (t >= et && !fired.has(key)) { fired.add(key); if (t - et < .3) clank(k === "b" ? 1.4 : .8, k === "b"); } }
+}
+function autoMouse(now, t) {                       // when nobody is moving the mouse, the cursor wanders
+  if (mouse.real && now - mouse.last < 3500) return;
+  mouse.x = innerWidth * (.5 + .32 * Math.sin(t * .9) * Math.cos(t * .37));
+  mouse.y = innerHeight * (.55 + .22 * Math.sin(t * 1.3 + 1));
+}
+function loop() {
+  const now = performance.now();
+  requestAnimationFrame(loop);
+  if (now - last < 1000 / 30 - 1) return;            // 30 fps, like the original
+  last = now;
+  prevT = T; T = ((now - t0) / 1000) % SECONDS;
+  if (T < prevT) { userClicks = []; fired.clear(); }  // new loop
+  autoMouse(now, T);
+  events(T);
+  const geo = renderScene(T);
+  toAscii(T, geo);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: none;
+    touch-action: none;
+}
+
+canvas[Attributes Style] {
+    aspect-ratio: auto 1366 / 633;
+    aspect-ratio: auto 1366 / 633;
+}
+user agent stylesheet
+canvas {
+    overflow-clip-margin: content-box;
+    overflow: clip;
+}
